@@ -2813,7 +2813,7 @@ export default function App() {
     setRecordingCountdown(null);
   }
 
-  async function startRecordingActual(stream) {
+  async function startRecordingActual(stream, shouldStart = () => true) {
     try {
       const audioTrack = stream.getAudioTracks()[0];
       const settings = audioTrack.getSettings();
@@ -2861,6 +2861,11 @@ export default function App() {
         throw new Error(`Could not create AudioContext at any sample rate.\nAttempts:\n${summary}`);
       }
 
+      if (!shouldStart()) {
+        stream.getTracks().forEach(track => track.stop());
+        await audioCtx.close();
+        return;
+      }
       const workletNode = new AudioWorkletNode(audioCtx, 'pcm-recorder-processor');
 
       // Accumulate raw PCM chunks from the worklet processor
@@ -3105,6 +3110,7 @@ export default function App() {
       if (_device.hidDevice.vendorId === 0x0911 && _device.hidDevice.productId === 0x149a) {
         const p = legacyPttRef.current;
         const held = Boolean(bitMask & ButtonEvent.RECORD);
+        if (p.device && p.device !== _device) return;
         if (held === p.held) return;
         p.held = held;
         if (held) {
@@ -3114,10 +3120,10 @@ export default function App() {
           try {
             const stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1 } });
             if (!p.held || p.device !== _device) { stream.getTracks().forEach(track => track.stop()); return; }
-            await legacyActionsRef.current.startRecordingActual(stream);
+            await legacyActionsRef.current.startRecordingActual(stream, () => p.held && p.device === _device);
             if (isRecordingRef.current && p.held) await _device.hidDevice.sendReport(0, Uint8Array.of(2,0,0,0,0,0,12,0,0)).catch(console.warn);
           } catch (err) { console.error('[Legacy PTT]', err); }
-          finally { p.starting = false; }
+          finally { p.starting = false; if (!isRecordingRef.current) p.device = null; }
         }
         if (!p.held && !p.starting && !p.stopping && p.device && isRecordingRef.current) {
           p.stopping = true;
