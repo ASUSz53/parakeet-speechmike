@@ -3046,6 +3046,9 @@ export default function App() {
   // Sets up a DictationDeviceManager, wires RECORD/STOP button events to the
   // recording lifecycle, and stores the manager for cleanup.  The `isRecordingRef`
   // / `isPausedRef` pattern avoids stale-closure issues inside the HID callback.
+  const legacyPttRef = useRef({ device: null, held: false, starting: false, stopping: false });
+  const legacyActionsRef = useRef(null);
+  legacyActionsRef.current = { startRecordingActual, stopRecording };
   const isRecordingRef = useRef(isRecording);
   const isPausedRef = useRef(isPaused);
   useEffect(() => { isRecordingRef.current = isRecording; }, [isRecording]);
@@ -3099,7 +3102,33 @@ export default function App() {
     await manager.init();
 
     // Wire physical buttons to recording actions
-    manager.addButtonEventListener((_device, bitMask) => {
+    manager.addButtonEventListener(async (_device, bitMask) => {
+      if (_device.hidDevice.vendorId === 0x0911 && _device.hidDevice.productId === 0x149a) {
+        const p = legacyPttRef.current;
+        const held = Boolean(bitMask & ButtonEvent.RECORD);
+        if (held === p.held) return;
+        p.held = held;
+        if (held) {
+          if (p.starting || p.stopping || isRecordingRef.current) return;
+          p.device = _device;
+          p.starting = true;
+          try {
+            const stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1 } });
+            if (!p.held || p.device !== _device) { stream.getTracks().forEach(track => track.stop()); return; }
+            await legacyActionsRef.current.startRecordingActual(stream);
+            if (isRecordingRef.current && p.held) await _device.hidDevice.sendReport(0, Uint8Array.of(2,0,0,0,0,0,12,0,0)).catch(console.warn);
+          } catch (err) { console.error('[Legacy PTT]', err); }
+          finally { p.starting = false; }
+        }
+        if (!p.held && !p.starting && !p.stopping && p.device && isRecordingRef.current) {
+          p.stopping = true;
+          try {
+            await p.device.hidDevice.sendReport(0, Uint8Array.of(2,0,0,0,0,0,0,0,0)).catch(console.warn);
+            await legacyActionsRef.current.stopRecording();
+          } finally { p.stopping = false; p.device = null; }
+        }
+        return;
+      }
       console.log('[Dictation] Button event received, bitMask:', bitMask);
 
       let handled = false;
@@ -3145,7 +3174,16 @@ export default function App() {
     });
 
     // Update UI when a device is physically disconnected
-    manager.addDeviceDisconnectedEventListener(() => {
+    manager.addDeviceDisconnectedEventListener(async (device) => {
+      const p = legacyPttRef.current;
+      if (p.device === device) {
+        p.held = false;
+        if (!p.starting && !p.stopping && isRecordingRef.current) {
+          p.stopping = true;
+          try { await legacyActionsRef.current.stopRecording(); }
+          finally { p.stopping = false; p.device = null; }
+        }
+      }
       const remaining = manager.getDevices();
       setDictationDevice(remaining.length > 0
         ? sanitizeDeviceName(remaining[0].hidDevice.productName)
