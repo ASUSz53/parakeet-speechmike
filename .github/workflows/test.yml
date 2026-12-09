@@ -25,6 +25,8 @@ jobs:
           node-version: 22
       # Tier-1 imports parakeet.js (needs onnxruntime-web); tier-2 spawns the
       # signaling server (needs express + ws). Each package vendors its own lock.
+      - name: Install root test dependencies
+        run: npm ci
       - name: Install app deps (onnxruntime-web)
         run: npm ci
         working-directory: app
