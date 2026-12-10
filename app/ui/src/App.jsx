@@ -2772,7 +2772,11 @@ export default function App() {
     try { await live.stop(); } catch (e) { console.warn('[Live] stop failed:', e); }
   }
 
+  const recordingCleanupRef = useRef(null);
+
   async function startRecordingCountdown() {
+    if (recordingCleanupRef.current) await recordingCleanupRef.current;
+    if (isRecordingRef.current) return;
     // Request microphone access immediately, in parallel with the countdown,
     // so the stream is ready by the time the countdown ends. This prevents
     // losing the first words of speech due to getUserMedia latency.
@@ -2928,7 +2932,10 @@ export default function App() {
       return;
     }
 
-    if (!isRecording) return;
+    if (!isRecordingRef.current || recordingCleanupRef.current) return;
+    let finishCleanup;
+    recordingCleanupRef.current = new Promise(resolve => { finishCleanup = resolve; });
+    try {
 
     console.log('[Record] Stopping recording...');
     // Flip awaitingFinal first so the live transcript and status banner
@@ -2975,16 +2982,16 @@ export default function App() {
     const sourceSampleRate = audioContext?.sampleRate ?? 48000;
     console.log(`[Record] Captured ${totalSamples} samples at ${sourceSampleRate}Hz (${(totalSamples / sourceSampleRate).toFixed(2)}s)`);
 
+    // Complete audio teardown before opening another microphone stream.
+    if (audioContext) {
+      try { await audioContext.close(); } catch (err) { console.warn('[Record] AudioContext close failed:', err); }
+      setAudioContext(null);
+    }
+
     // Resample from mic native rate → 16kHz mono
     const targetSampleRate = 16000;
     const pcm16k = await resamplePcmTo16k(rawPcm, sourceSampleRate);
     console.log(`[Record] Resampled to 16kHz (${pcm16k.length} samples, ${(pcm16k.length / 16000).toFixed(2)}s)`);
-
-    // Close the recording AudioContext
-    if (audioContext) {
-      try { audioContext.close(); } catch (_) { /* ignore */ }
-      setAudioContext(null);
-    }
 
     // Build a WAV from the 16kHz PCM. It travels with the resulting entry as
     // its in-memory audio (inline player + "Transcribe again").
@@ -3003,6 +3010,10 @@ export default function App() {
     if (modelRef.current && !isTranscribingRef.current) setStatus('modelReady');
     console.log('[Record] Queuing for transcription...');
     captureQueue.submit({ pcm: pcm16k, opts: { safeName, audioDuration: pcm16k.length / targetSampleRate, audioBlob: wavBlob } });
+    } finally {
+      recordingCleanupRef.current = null;
+      finishCleanup();
+    }
   }
 
   // Pause recording by suspending the AudioContext. The worklet stops receiving
@@ -3118,6 +3129,8 @@ export default function App() {
           p.device = _device;
           p.starting = true;
           try {
+            if (recordingCleanupRef.current) await recordingCleanupRef.current;
+            if (!p.held || p.device !== _device || isRecordingRef.current) return;
             const stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1 } });
             if (!p.held || p.device !== _device) { stream.getTracks().forEach(track => track.stop()); return; }
             await legacyActionsRef.current.startRecordingActual(stream, () => p.held && p.device === _device);
