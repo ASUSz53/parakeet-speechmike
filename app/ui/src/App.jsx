@@ -760,6 +760,7 @@ export default function App() {
   const [text, setText] = useState('');
   const [latestMetrics, setLatestMetrics] = useState(null);
   const [transcriptions, setTranscriptions] = useState([]);
+  const [dictationDocument, setDictationDocument] = useState('');
   // Track the most recently added transcription ID for fade-in animation
   const newestTranscriptionIdRef = useRef(null);
   const [isTranscribing, setIsTranscribing] = useState(false);
@@ -3096,8 +3097,6 @@ export default function App() {
     const { DictationDeviceManager, ButtonEvent } = lib;
 
     const manager = new DictationDeviceManager();
-    await manager.init();
-
     // Wire physical buttons to recording actions
     manager.addButtonEventListener((_device, bitMask) => {
       console.log('[Dictation] Button event received, bitMask:', bitMask);
@@ -3157,6 +3156,7 @@ export default function App() {
       setDictationDevice(sanitizeDeviceName(device.hidDevice.productName));
     });
 
+    await manager.init();
     if (requestDevice) {
       const devices = await manager.requestDevice();
       if (devices.length > 0) {
@@ -3663,6 +3663,7 @@ export default function App() {
         };
         newestTranscriptionIdRef.current = newTranscription.id;
         setTranscriptions(prev => [newTranscription, ...prev]);
+        setDictationDocument(prev => [prev, res.utterance_text].filter(Boolean).join('\n\n'));
       }
       setText(res.utterance_text); // Show latest transcription
       setStatus('modelReady'); // Ready for next file
@@ -4947,6 +4948,12 @@ export default function App() {
           </div>
         </Modal>
       )}
+      <section style={{ margin: '1rem 0' }}>
+        <h3>Diktiertext</h3>
+        <textarea aria-label="Fortlaufender Diktiertext" value={dictationDocument} onChange={e => setDictationDocument(e.target.value)} rows={10} style={{ width: '100%', boxSizing: 'border-box' }} />
+        <button onClick={async () => { try { await navigator.clipboard.writeText(dictationDocument); } catch (err) { console.error(err); alert('Kopieren fehlgeschlagen. Bitte Text markieren und kopieren.'); } }}>Text kopieren</button>
+        <button onClick={() => { if (window.confirm('Diktiertext leeren?')) setDictationDocument(''); }}>Text leeren</button>
+      </section>
       <div className="app-header">
         <div className="app-header__title-row">
           <img src="/favicon.svg" alt="" aria-hidden="true" className="app-logo" />
