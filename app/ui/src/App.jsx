@@ -2772,11 +2772,7 @@ export default function App() {
     try { await live.stop(); } catch (e) { console.warn('[Live] stop failed:', e); }
   }
 
-  const recordingCleanupRef = useRef(null);
-
   async function startRecordingCountdown() {
-    if (recordingCleanupRef.current) await recordingCleanupRef.current;
-    if (isRecordingRef.current) return;
     // Request microphone access immediately, in parallel with the countdown,
     // so the stream is ready by the time the countdown ends. This prevents
     // losing the first words of speech due to getUserMedia latency.
@@ -2817,7 +2813,7 @@ export default function App() {
     setRecordingCountdown(null);
   }
 
-  async function startRecordingActual(stream, shouldStart = () => true) {
+  async function startRecordingActual(stream) {
     try {
       const audioTrack = stream.getAudioTracks()[0];
       const settings = audioTrack.getSettings();
@@ -2865,11 +2861,6 @@ export default function App() {
         throw new Error(`Could not create AudioContext at any sample rate.\nAttempts:\n${summary}`);
       }
 
-      if (!shouldStart()) {
-        stream.getTracks().forEach(track => track.stop());
-        await audioCtx.close();
-        return;
-      }
       const workletNode = new AudioWorkletNode(audioCtx, 'pcm-recorder-processor');
 
       // Accumulate raw PCM chunks from the worklet processor
@@ -2932,10 +2923,7 @@ export default function App() {
       return;
     }
 
-    if (!isRecordingRef.current || recordingCleanupRef.current) return;
-    let finishCleanup;
-    recordingCleanupRef.current = new Promise(resolve => { finishCleanup = resolve; });
-    try {
+    if (!isRecording) return;
 
     console.log('[Record] Stopping recording...');
     // Flip awaitingFinal first so the live transcript and status banner
@@ -2982,16 +2970,16 @@ export default function App() {
     const sourceSampleRate = audioContext?.sampleRate ?? 48000;
     console.log(`[Record] Captured ${totalSamples} samples at ${sourceSampleRate}Hz (${(totalSamples / sourceSampleRate).toFixed(2)}s)`);
 
-    // Complete audio teardown before opening another microphone stream.
-    if (audioContext) {
-      try { await audioContext.close(); } catch (err) { console.warn('[Record] AudioContext close failed:', err); }
-      setAudioContext(null);
-    }
-
     // Resample from mic native rate → 16kHz mono
     const targetSampleRate = 16000;
     const pcm16k = await resamplePcmTo16k(rawPcm, sourceSampleRate);
     console.log(`[Record] Resampled to 16kHz (${pcm16k.length} samples, ${(pcm16k.length / 16000).toFixed(2)}s)`);
+
+    // Close the recording AudioContext
+    if (audioContext) {
+      try { audioContext.close(); } catch (_) { /* ignore */ }
+      setAudioContext(null);
+    }
 
     // Build a WAV from the 16kHz PCM. It travels with the resulting entry as
     // its in-memory audio (inline player + "Transcribe again").
@@ -3010,10 +2998,6 @@ export default function App() {
     if (modelRef.current && !isTranscribingRef.current) setStatus('modelReady');
     console.log('[Record] Queuing for transcription...');
     captureQueue.submit({ pcm: pcm16k, opts: { safeName, audioDuration: pcm16k.length / targetSampleRate, audioBlob: wavBlob } });
-    } finally {
-      recordingCleanupRef.current = null;
-      finishCleanup();
-    }
   }
 
   // Pause recording by suspending the AudioContext. The worklet stops receiving
@@ -3063,9 +3047,6 @@ export default function App() {
   // Sets up a DictationDeviceManager, wires RECORD/STOP button events to the
   // recording lifecycle, and stores the manager for cleanup.  The `isRecordingRef`
   // / `isPausedRef` pattern avoids stale-closure issues inside the HID callback.
-  const legacyPttRef = useRef({ device: null, held: false, starting: false, stopping: false });
-  const legacyActionsRef = useRef(null);
-  legacyActionsRef.current = { startRecordingActual, stopRecording };
   const isRecordingRef = useRef(isRecording);
   const isPausedRef = useRef(isPaused);
   useEffect(() => { isRecordingRef.current = isRecording; }, [isRecording]);
@@ -3117,36 +3098,7 @@ export default function App() {
 
     const manager = new DictationDeviceManager();
     // Wire physical buttons to recording actions
-    manager.addButtonEventListener(async (_device, bitMask) => {
-      if (_device.hidDevice.vendorId === 0x0911 && _device.hidDevice.productId === 0x149a) {
-        const p = legacyPttRef.current;
-        const held = Boolean(bitMask & ButtonEvent.RECORD);
-        if (p.device && p.device !== _device) return;
-        if (held === p.held) return;
-        p.held = held;
-        if (held) {
-          if (p.starting || p.stopping || isRecordingRef.current) return;
-          p.device = _device;
-          p.starting = true;
-          try {
-            if (recordingCleanupRef.current) await recordingCleanupRef.current;
-            if (!p.held || p.device !== _device || isRecordingRef.current) return;
-            const stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1 } });
-            if (!p.held || p.device !== _device) { stream.getTracks().forEach(track => track.stop()); return; }
-            await legacyActionsRef.current.startRecordingActual(stream, () => p.held && p.device === _device);
-            if (isRecordingRef.current && p.held) await _device.hidDevice.sendReport(0, Uint8Array.of(2,0,0,0,0,0,12,0,0)).catch(console.warn);
-          } catch (err) { console.error('[Legacy PTT]', err); }
-          finally { p.starting = false; if (!isRecordingRef.current) p.device = null; }
-        }
-        if (!p.held && !p.starting && !p.stopping && p.device && isRecordingRef.current) {
-          p.stopping = true;
-          try {
-            await p.device.hidDevice.sendReport(0, Uint8Array.of(2,0,0,0,0,0,0,0,0)).catch(console.warn);
-            await legacyActionsRef.current.stopRecording();
-          } finally { p.stopping = false; p.device = null; }
-        }
-        return;
-      }
+    manager.addButtonEventListener((_device, bitMask) => {
       console.log('[Dictation] Button event received, bitMask:', bitMask);
 
       let handled = false;
@@ -3192,16 +3144,7 @@ export default function App() {
     });
 
     // Update UI when a device is physically disconnected
-    manager.addDeviceDisconnectedEventListener(async (device) => {
-      const p = legacyPttRef.current;
-      if (p.device === device) {
-        p.held = false;
-        if (!p.starting && !p.stopping && isRecordingRef.current) {
-          p.stopping = true;
-          try { await legacyActionsRef.current.stopRecording(); }
-          finally { p.stopping = false; p.device = null; }
-        }
-      }
+    manager.addDeviceDisconnectedEventListener(() => {
       const remaining = manager.getDevices();
       setDictationDevice(remaining.length > 0
         ? sanitizeDeviceName(remaining[0].hidDevice.productName)
